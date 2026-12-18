@@ -104,17 +104,19 @@ jobs:
           shutil.copy(ffmpeg, 'ffmpeg_arm64')
           shutil.copy(ffprobe, 'ffprobe_arm64')
           "
-          # x86_64 バイナリを evermeet.cx から取得
-          curl -fsSL https://evermeet.cx/ffmpeg/getrelease/ffmpeg/zip -o ffmpeg_x64.zip
-          curl -fsSL https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip -o ffprobe_x64.zip
-          unzip -o ffmpeg_x64.zip
-          unzip -o ffprobe_x64.zip
+          # x86_64 バイナリは arm64 と同じ static-ffmpeg の配布元（v8.0）から取る
+          # （evermeet.cx は 2026-12 に 410 Gone になった）
+          curl -fsSL -o ffmpeg_x64.zip https://github.com/zackees/ffmpeg_bins/raw/main/v8.0/darwin.zip
+          mkdir -p ffmpeg_x64 && unzip -o -q ffmpeg_x64.zip -d ffmpeg_x64
+          X64_FFMPEG=$(find ffmpeg_x64 -type f -name ffmpeg | head -1)
+          X64_FFPROBE=$(find ffmpeg_x64 -type f -name ffprobe | head -1)
+          lipo -archs "$X64_FFMPEG" | grep -q x86_64 || { echo "x86_64 の ffmpeg ではない: $X64_FFMPEG"; exit 1; }
+          lipo -archs "$X64_FFPROBE" | grep -q x86_64 || { echo "x86_64 の ffprobe ではない: $X64_FFPROBE"; exit 1; }
           # universal2 fat binary を作成
-          lipo -create ffmpeg_arm64 ffmpeg -output ffmpeg_universal
-          lipo -create ffprobe_arm64 ffprobe -output ffprobe_universal
-          mv ffmpeg_universal ffmpeg
-          mv ffprobe_universal ffprobe
+          lipo -create ffmpeg_arm64 "$X64_FFMPEG" -output ffmpeg
+          lipo -create ffprobe_arm64 "$X64_FFPROBE" -output ffprobe
           chmod +x ffmpeg ffprobe
+          lipo -archs ffmpeg
 
       - name: Pre-fetch deno (JS runtime for yt-dlp, universal2)
         run: |
