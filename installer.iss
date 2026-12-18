@@ -1,6 +1,6 @@
 [Setup]
 AppName=YT2MP3
-AppVersion=1.0.0
+AppVersion=1.1.0
 AppPublisher=tatsuabe69
 DefaultDirName={autopf}\YT2MP3
 DefaultGroupName=YT2MP3
@@ -19,7 +19,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "デスクトップにショートカットを作成"; GroupDescription: "追加タスク:"; Flags: unchecked
 
 [Files]
-Source: "dist\YT2MP3.exe"; DestDir: "{app}"; Flags: ignoreversion
+; --onedir のビルド（deno 同梱のため）。フォルダごと入れる
+Source: "dist\YT2MP3\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\YT2MP3"; Filename: "{app}\YT2MP3.exe"

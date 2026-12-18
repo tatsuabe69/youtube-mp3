@@ -1,4 +1,5 @@
 flask>=3.0
-yt-dlp>=2024.1.1
+yt-dlp>=2026.12.12
+yt-dlp-ejs>=0.9.0
 static-ffmpeg>=2.5
 pywebview>=5.0

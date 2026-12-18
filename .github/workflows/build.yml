@@ -11,6 +11,9 @@ on:
         required: true
         default: 'v1.1.0'
 
+env:
+  DENO_VERSION: v2.9.9
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -21,8 +24,22 @@ jobs:
         with:
           python-version: '3.12'
 
+      # yt-dlp-ejs = YouTube の JS チャレンジを解く台本。これと deno が無いと 403 になる
       - name: Install dependencies
-        run: pip install flask yt-dlp static-ffmpeg pywebview pyinstaller
+        run: pip install --upgrade flask yt-dlp yt-dlp-ejs static-ffmpeg pywebview pyinstaller
+
+      - name: Pre-fetch deno (JS runtime for yt-dlp)
+        shell: pwsh
+        run: |
+          $v = "${{ env.DENO_VERSION }}"
+          $base = "https://github.com/denoland/deno/releases/download/$v"
+          Invoke-WebRequest "$base/deno-x86_64-pc-windows-msvc.zip" -OutFile deno.zip
+          Invoke-WebRequest "$base/deno-x86_64-pc-windows-msvc.zip.sha256sum" -OutFile deno.zip.sha256sum
+          $expected = (Select-String -Path deno.zip.sha256sum -Pattern '[0-9A-Fa-f]{64}').Matches[0].Value
+          $actual = (Get-FileHash deno.zip -Algorithm SHA256).Hash
+          if ($actual -ne $expected) { throw "deno.zip のハッシュが合わない: $actual != $expected" }
+          Expand-Archive deno.zip -DestinationPath . -Force
+          ./deno.exe --version
 
       - name: Pre-fetch ffmpeg binaries
         run: |
@@ -34,12 +51,15 @@ jobs:
           print('ffmpeg:', ffmpeg)
           "
 
+      # deno が約100MB あるので --onefile をやめる（起動のたびに一時フォルダへ展開されて遅くなるため）
       - name: Build exe
         run: |
-          pyinstaller --onefile --noconsole --name YT2MP3 `
+          pyinstaller --onedir --noconsole --name YT2MP3 `
             --add-binary "ffmpeg.exe;." `
             --add-binary "ffprobe.exe;." `
+            --add-binary "deno.exe;." `
             --collect-all yt_dlp `
+            --collect-all yt_dlp_ejs `
             --collect-all webview `
             --hidden-import flask `
             --hidden-import engineio.async_drivers.threading `
@@ -70,7 +90,7 @@ jobs:
       - name: Install dependencies
         run: |
           /Library/Frameworks/Python.framework/Versions/3.12/bin/pip3 install \
-            flask yt-dlp static-ffmpeg pywebview pyinstaller pyinstaller-hooks-contrib
+            --upgrade flask yt-dlp yt-dlp-ejs static-ffmpeg pywebview pyinstaller pyinstaller-hooks-contrib
           ARCHFLAGS="-arch x86_64 -arch arm64" \
             /Library/Frameworks/Python.framework/Versions/3.12/bin/pip3 install \
             --no-binary markupsafe --force-reinstall markupsafe
@@ -96,6 +116,22 @@ jobs:
           mv ffprobe_universal ffprobe
           chmod +x ffmpeg ffprobe
 
+      - name: Pre-fetch deno (JS runtime for yt-dlp, universal2)
+        run: |
+          base="https://github.com/denoland/deno/releases/download/${DENO_VERSION}"
+          for arch in aarch64 x86_64; do
+            f="deno-${arch}-apple-darwin.zip"
+            curl -fsSL -o "$f" "$base/$f"
+            curl -fsSL -o "$f.sha256sum" "$base/$f.sha256sum"
+            expected=$(grep -oE '[0-9a-fA-F]{64}' "$f.sha256sum" | head -1 | tr 'A-F' 'a-f')
+            actual=$(shasum -a 256 "$f" | cut -d' ' -f1)
+            [ "$actual" = "$expected" ] || { echo "$f のハッシュが合わない"; exit 1; }
+            mkdir -p "deno_$arch" && unzip -o "$f" -d "deno_$arch"
+          done
+          lipo -create deno_aarch64/deno deno_x86_64/deno -output deno
+          chmod +x deno
+          ./deno --version
+
       - name: Build app
         run: |
           /Library/Frameworks/Python.framework/Versions/3.12/bin/pyinstaller \
@@ -103,7 +139,9 @@ jobs:
             --target-arch universal2 \
             --add-binary "ffmpeg:." \
             --add-binary "ffprobe:." \
+            --add-binary "deno:." \
             --collect-all yt_dlp \
+            --collect-all yt_dlp_ejs \
             --collect-all webview \
             --hidden-import flask \
             --hidden-import engineio.async_drivers.threading \

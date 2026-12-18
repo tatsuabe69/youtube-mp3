@@ -5,6 +5,7 @@ import tempfile
 from pathlib import Path
 from flask import Flask, request, jsonify, send_file, render_template_string
 import yt_dlp
+from yt_dlp.version import __version__ as YTDLP_VERSION
 
 app = Flask(__name__)
 
@@ -12,6 +13,7 @@ TMP_DIR = Path(tempfile.gettempdir()) / "yt-mp3"
 TMP_DIR.mkdir(exist_ok=True)
 
 TITLES: dict[str, str] = {}  # token → title（ローカル用インメモリ）
+MAX_ATTEMPTS = 5  # YouTube の 403 に当たったときの取り直し回数（初回を含む）
 
 
 def get_ffmpeg_dir() -> str | None:
@@ -48,6 +50,65 @@ def get_ffmpeg_dir() -> str | None:
         return str(Path(ffmpeg).parent)
     except Exception:
         return None
+
+
+def get_js_runtimes() -> dict:
+    """YouTube の JS チャレンジを解く実行環境（yt-dlp の EJS 用）を返す。
+
+    yt-dlp は JS 実行環境なしの YouTube 取得を非推奨にしていて、無いと使える形式が減る。
+    同梱の deno → PATH 上の deno → PATH 上の node の順で使う。
+    """
+    import sys, platform, shutil
+    exe = 'deno.exe' if platform.system() == 'Windows' else 'deno'
+    candidates = []
+    if getattr(sys, 'frozen', False):
+        candidates += [Path(sys._MEIPASS) / exe, Path(sys.executable).parent / exe]
+    candidates.append(Path(__file__).resolve().parent / exe)  # 開発時: リポジトリ直下
+
+    runtimes: dict = {}
+    bundled = next((c for c in candidates if c.exists()), None)
+    if bundled:
+        runtimes['deno'] = {'path': str(bundled)}
+    elif shutil.which('deno'):
+        runtimes['deno'] = {}
+    if shutil.which('node'):
+        runtimes['node'] = {}
+    return runtimes
+
+
+class _YdlLogger:
+    """yt-dlp の警告を握りつぶさず、失敗時の説明に使うために集める。"""
+
+    def __init__(self):
+        self.warnings: list[str] = []
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        self.warnings.append(msg)
+
+    def error(self, msg):
+        pass
+
+
+def explain_error(e: Exception, runtimes: dict) -> str:
+    """yt-dlp の英語のエラーを、次に何をすればいいか分かる日本語にする。"""
+    msg = re.sub(r'^ERROR:\s*', '', str(e))
+    if '403' in msg and not runtimes:
+        return ('YouTube に取得を断られました（403）。暗号を解く部品（Deno）が見つかりません。'
+                'アプリを入れ直すか、Deno か Node.js を入れてください。（' + msg + '）')
+    if '403' in msg:
+        return (f'YouTube に {MAX_ATTEMPTS} 回続けて取得を断られました（403）。'
+                'アプリを最新版に更新するか、時間をおいて試してください。（' + msg + '）')
+    if 'Sign in' in msg or 'confirm you' in msg:
+        return 'YouTube にログインを求められました。年齢制限・限定公開の動画は取得できません。（' + msg + '）'
+    if 'Video unavailable' in msg or 'Private video' in msg:
+        return 'この動画は見られない状態です（削除・非公開など）。（' + msg + '）'
+    return msg
 
 
 HTML = """<!DOCTYPE html>
@@ -434,6 +495,7 @@ async function convert() {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '変換失敗');
+    if (data.attempts > 1) console.warn(`YouTube の 403 で ${data.attempts - 1} 回取り直しました`);
 
     // 完了アニメーション
     bar.classList.remove('loading');
@@ -508,20 +570,40 @@ def api_convert():
             "preferredquality": quality,
         }],
         "quiet": True,
-        "no_warnings": True,
+        "noprogress": True,
     }
 
     ffmpeg_dir = get_ffmpeg_dir()
     if ffmpeg_dir:
         ydl_opts["ffmpeg_location"] = ffmpeg_dir
 
+    runtimes = get_js_runtimes()
+    if runtimes:
+        ydl_opts["js_runtimes"] = runtimes
+    logger = _YdlLogger()
+    ydl_opts["logger"] = logger
+
+    # YouTube は同じ条件でも数回に1回、音声の取得を 403 で断る（2026-12-19 実測で約 3 割）。
+    # 取り直すと新しい URL が発行されて通るので、403 のときだけ最大 MAX_ATTEMPTS 回やり直す。
+    attempt_errors: list[str] = []
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            title = info.get("title", "audio")
-            duration_sec = info.get("duration", 0) or 0
-            m, s = divmod(int(duration_sec), 60)
-            duration_str = f"{m}:{s:02d}"
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                break
+            except yt_dlp.utils.DownloadError as e:
+                attempt_errors.append(f"{attempt}回目: {e}")
+                if "403" not in str(e) or attempt == MAX_ATTEMPTS:
+                    raise
+                for leftover in TMP_DIR.glob(f"{token}.*"):
+                    leftover.unlink(missing_ok=True)
+                print(f"[yt-mp3] 403 のため取り直します（{attempt}/{MAX_ATTEMPTS}）", flush=True)
+
+        title = info.get("title", "audio")
+        duration_sec = info.get("duration", 0) or 0
+        m, s = divmod(int(duration_sec), 60)
+        duration_str = f"{m}:{s:02d}"
 
         size = output_path.stat().st_size
         size_str = f"{size / 1024 / 1024:.1f} MB" if size >= 1024 * 1024 else f"{size // 1024} KB"
@@ -533,10 +615,18 @@ def api_convert():
             "title": title,
             "duration": duration_str,
             "filesize": size_str,
+            "attempts": len(attempt_errors) + 1,
         })
 
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        log_path = Path(tempfile.gettempdir()) / "yt-mp3-error.txt"
+        log_path.write_text(
+            f"url={url}\nruntimes={runtimes}\nyt-dlp={YTDLP_VERSION}\n"
+            f"error={e}\nattempts:\n" + "\n".join(attempt_errors) +
+            "\nwarnings:\n" + "\n".join(logger.warnings),
+            encoding="utf-8",
+        )
+        return jsonify({"error": explain_error(e, runtimes)}), 500
 
 
 @app.route("/api/download/<token>")

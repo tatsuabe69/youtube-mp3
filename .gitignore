@@ -3,3 +3,11 @@ downloads/
 __pycache__/
 *.pyc
 *.pyo
+build/
+dist/
+*.spec
+ffmpeg.exe
+ffprobe.exe
+deno.exe
+deno.zip
+deno.zip.sha256sum
