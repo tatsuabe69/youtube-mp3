@@ -22,8 +22,45 @@ def start_flask(port: int):
     app.run(host='127.0.0.1', port=port, debug=False, use_reloader=False)
 
 
+def _unique_path(folder: Path, stem: str, ext: str) -> Path:
+    """同名のファイルがあれば (1), (2)… を付ける"""
+    dst = folder / f'{stem}{ext}'
+    counter = 1
+    while dst.exists():
+        dst = folder / f'{stem} ({counter}){ext}'
+        counter += 1
+    return dst
+
+
+def _reveal(path: Path) -> None:
+    """ファイルマネージャーでファイルを選択状態で開く"""
+    import subprocess, platform
+    if platform.system() == 'Windows':
+        subprocess.Popen(['explorer', '/select,', str(path)])
+    elif platform.system() == 'Darwin':
+        subprocess.Popen(['open', '-R', str(path)])
+    else:
+        subprocess.Popen(['xdg-open', str(path.parent)])
+
+
 class DownloadApi:
     """pywebview JS API: ダウンロードボタンから呼ばれる"""
+
+    def save_transcript(self, job_id: str, kind: str):
+        """文字起こしを Downloads に .txt か .srt で書き出す"""
+        if not re.match(r'^[a-f0-9]{12}$', job_id or '') or kind not in ('txt', 'srt'):
+            return {'error': 'Invalid request'}
+        from transcriber import TRANSCRIBER
+        got = TRANSCRIBER.export(job_id, kind)
+        if got is None:
+            return {'error': '文字起こしの結果が見つかりません'}
+        stem, content = got
+        downloads = Path.home() / 'Downloads'
+        downloads.mkdir(exist_ok=True)
+        dst = _unique_path(downloads, stem, f'.{kind}')
+        dst.write_text(content, encoding='utf-8')
+        _reveal(dst)
+        return {'ok': True, 'path': str(dst)}
 
     def save_file(self, token: str):
         """変換済み MP3 をユーザーの Downloads フォルダにコピーする"""
@@ -46,24 +83,9 @@ class DownloadApi:
         downloads = Path.home() / 'Downloads'
         downloads.mkdir(exist_ok=True)
 
-        dst = downloads / f'{safe_name}.mp3'
-        # 同名ファイルが存在する場合は連番
-        counter = 1
-        while dst.exists():
-            dst = downloads / f'{safe_name} ({counter}).mp3'
-            counter += 1
-
+        dst = _unique_path(downloads, safe_name, '.mp3')
         shutil.copy2(src, dst)
-
-        # ファイルマネージャーでファイルを選択状態で開く
-        import subprocess, platform
-        if platform.system() == 'Windows':
-            subprocess.Popen(['explorer', '/select,', str(dst)])
-        elif platform.system() == 'Darwin':
-            subprocess.Popen(['open', '-R', str(dst)])
-        else:
-            subprocess.Popen(['xdg-open', str(downloads)])
-
+        _reveal(dst)
         return {'ok': True, 'path': str(dst)}
 
 

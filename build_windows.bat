@@ -30,6 +30,7 @@ pyinstaller --noconfirm --onedir --noconsole --name YT2MP3 ^
   --add-binary "ffmpeg.exe;." ^
   --add-binary "ffprobe.exe;." ^
   --add-binary "deno.exe;." ^
+  --add-data "haas_worker.py;." ^
   --collect-all yt_dlp ^
   --collect-all yt_dlp_ejs ^
   --collect-all webview ^

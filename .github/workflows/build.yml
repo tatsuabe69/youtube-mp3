@@ -58,6 +58,7 @@ jobs:
             --add-binary "ffmpeg.exe;." `
             --add-binary "ffprobe.exe;." `
             --add-binary "deno.exe;." `
+            --add-data "haas_worker.py;." `
             --collect-all yt_dlp `
             --collect-all yt_dlp_ejs `
             --collect-all webview `
@@ -142,6 +143,7 @@ jobs:
             --add-binary "ffmpeg:." \
             --add-binary "ffprobe:." \
             --add-binary "deno:." \
+            --add-data "haas_worker.py:." \
             --collect-all yt_dlp \
             --collect-all yt_dlp_ejs \
             --collect-all webview \

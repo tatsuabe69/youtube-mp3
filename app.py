@@ -3,9 +3,12 @@ import re
 import uuid
 import tempfile
 from pathlib import Path
+import io
 from flask import Flask, request, jsonify, send_file, render_template_string
 import yt_dlp
 from yt_dlp.version import __version__ as YTDLP_VERSION
+
+from transcriber import TRANSCRIBER, MODE_LABELS
 
 app = Flask(__name__)
 
@@ -389,6 +392,62 @@ HTML = """<!DOCTYPE html>
   }
   @keyframes spin { to { transform: rotate(360deg); } }
 
+  /* 文字起こし（Haas の環境がある PC だけに出る） */
+  .ts { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--border); }
+  .ts[hidden], .ts [hidden] { display: none !important; }
+  .ts-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .ts-row .quality-pills { flex: 1; }
+  .ts-start {
+    display: inline-flex; align-items: center; gap: 8px;
+    background: var(--white); color: var(--text);
+    border: 1.5px solid var(--text); border-radius: 11px;
+    padding: 10px 18px;
+    font-family: inherit; font-size: 0.88rem; font-weight: 700;
+    cursor: pointer; transition: background 0.15s;
+  }
+  .ts-start:hover { background: var(--bg); }
+  .ts-start:disabled { border-color: #c8c8c8; color: #7a7a7a; cursor: not-allowed; background: var(--white); }
+  .ts-start .spinner { border-color: rgba(26,26,26,0.2); border-top-color: var(--text); margin-right: 0; }
+  .ts svg { width: 16px; height: 16px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1; stroke-linecap: round; stroke-linejoin: round; }
+  /* 金色の地（--gold-subtle）の上の小さい字は --text-sub だと 4.47:1 で足りないので、この欄だけ少し濃く（5.8:1） */
+  .ts-hint, .ts-meta, .ts-wait, .ts-stages li { color: #595959; }
+  .ts-hint { font-size: 0.8rem; margin-top: 8px; word-break: keep-all; overflow-wrap: anywhere; }
+  .ts-stages { list-style: none; display: flex; gap: 20px; flex-wrap: wrap; margin-top: 16px; }
+  .ts-stages li { display: flex; align-items: center; gap: 7px; font-size: 0.83rem; }
+  .ts-stages .mark {
+    width: 14px; height: 14px; border-radius: 50%; flex-shrink: 0;
+    border: 1.5px solid var(--text-sub);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .ts-stages li.now { color: var(--text); font-weight: 700; }
+  .ts-stages li.now .mark { border: none; background: var(--gold); animation: tsPulse 1.2s ease-in-out infinite; }
+  .ts-stages li.done .mark { border: none; color: var(--gold-dark); }
+  .ts-stages li.done .mark svg { width: 14px; height: 14px; stroke-width: 1.6; }
+  @keyframes tsPulse { 50% { opacity: 0.35; } }
+  @media (prefers-reduced-motion: reduce) { .ts-stages li.now .mark { animation: none; } }
+  .ts-wait { font-size: 0.8rem; margin-top: 8px; }
+  .ts .error { margin-top: 12px; }
+  .ts-out { margin-top: 16px; }
+  .ts-meta { font-size: 0.8rem; margin-bottom: 8px; }
+  .ts-text {
+    background: var(--white); border: 1.5px solid var(--border); border-radius: 11px;
+    padding: 14px 16px; max-height: 260px; overflow-y: auto;
+    font-size: 0.9rem; line-height: 1.85; color: var(--text);
+    white-space: pre-wrap; line-break: strict; overflow-wrap: anywhere;
+  }
+  .ts-text:focus { outline: 2px solid var(--gold); outline-offset: 1px; }
+  .ts-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .ts-act {
+    flex: 1 1 auto; display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    background: var(--white); color: var(--text);
+    border: 1.5px solid var(--border); border-radius: 11px;
+    padding: 11px 12px; white-space: nowrap;
+    font-family: inherit; font-size: 0.83rem; font-weight: 600;
+    cursor: pointer; transition: border-color 0.15s;
+  }
+  .ts-act:hover { border-color: var(--gold); }
+  .ts-act svg { color: var(--text-sub); }
+
   /* Footer */
   .footer {
     margin-top: 24px;
@@ -454,6 +513,45 @@ HTML = """<!DOCTYPE html>
       </div>
     </div>
     <button class="download-btn" id="dlBtn">ダウンロード</button>
+
+    <div class="ts" id="tsBox" hidden>
+      <div class="input-label">文字起こし</div>
+      <div class="ts-row">
+        <div class="quality-pills" role="radiogroup" aria-label="文字起こしの書き方">
+          <input type="radio" name="tsmode" id="tsVerbatim" value="verbatim">
+          <label class="pill" for="tsVerbatim">そのまま</label>
+          <input type="radio" name="tsmode" id="tsIntended" value="intended" checked>
+          <label class="pill" for="tsIntended">読みやすく</label>
+        </div>
+        <button class="ts-start" id="tsBtn" type="button">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="1.5" width="5" height="8" rx="2.5"/><path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2M5.5 14.5h5"/></svg>
+          <span class="ts-label">文字起こし</span>
+        </button>
+      </div>
+      <p class="ts-hint" id="tsHint"></p>
+      <ol class="ts-stages" id="tsStages" hidden></ol>
+      <p class="ts-wait" id="tsWait" hidden></p>
+      <div class="error" id="tsError"></div>
+      <div class="ts-out" id="tsOut" hidden>
+        <div class="ts-meta" id="tsMeta"></div>
+        <div class="ts-text" id="tsText" tabindex="0"></div>
+        <div class="ts-actions" id="tsActions">
+          <button class="ts-act" id="tsCopy" type="button">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="9" rx="1.5"/><path d="M10.5 5.5V3A1.5 1.5 0 0 0 9 1.5H4A1.5 1.5 0 0 0 2.5 3v6.5A1.5 1.5 0 0 0 4 11h1.5"/></svg>
+            <span>コピー</span>
+          </button>
+          <button class="ts-act" id="tsSaveTxt" type="button">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 1.5H4A1.5 1.5 0 0 0 2.5 3v10A1.5 1.5 0 0 0 4 14.5h8a1.5 1.5 0 0 0 1.5-1.5V5.5z"/><path d="M9.5 1.5v4h4M5.5 8.5h5M5.5 11h5"/></svg>
+            <span>テキストで保存</span>
+          </button>
+          <button class="ts-act" id="tsSaveSrt" type="button">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="3.5" width="13" height="9" rx="1.5"/><path d="M4.5 7.5h4M10 7.5h1.5M4.5 10h2M8 10h3.5"/></svg>
+            <span>字幕（SRT）で保存</span>
+          </button>
+        </div>
+        <p class="ts-hint">字幕の時刻は目安です（約30秒の区切りを、文字数で割り振っています）</p>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -476,6 +574,7 @@ async function convert() {
   btn.innerHTML = '<span class="spinner"></span>変換中';
   errorBox.style.display = 'none';
   resultBox.style.display = 'none';
+  tsReset(null);
   progressArea.style.display = 'block';
   label.textContent = 'ダウンロード・変換中...';
 
@@ -520,6 +619,7 @@ async function convert() {
         window.location.href = `/api/download/${data.token}`;
       }
     };
+    tsReset(data.token);
     resultBox.style.display = 'block';
   } catch(e) {
     bar.classList.remove('loading');
@@ -531,6 +631,168 @@ async function convert() {
     btn.textContent = '変換';
   }
 }
+
+// ---- 文字起こし（Haas の環境がある PC だけ） ----
+const TS_HINTS = {
+  verbatim: 'そのまま：「えー」「あの」も含めて、話したとおりに書きます',
+  intended: '読みやすく：「えー」などの言いよどみを除き、句読点を整えます',
+};
+const TS_CHECK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3 3 7-7"/></svg>';
+const ts = {available: false, token: null, job: null, timer: null, text: ''};
+const $ = id => document.getElementById(id);
+
+function tsMode() { return document.querySelector('input[name="tsmode"]:checked').value; }
+function tsShowHint() { $('tsHint').textContent = TS_HINTS[tsMode()]; }
+
+function tsSetBusy(busy) {
+  const btn = $('tsBtn');
+  btn.disabled = busy;
+  btn.querySelector('.ts-label').textContent = busy ? '文字起こし中' : '文字起こし';
+  const icon = btn.querySelector('svg, .spinner');
+  if (busy && icon.tagName.toLowerCase() === 'svg') {
+    ts.icon = icon;
+    const sp = document.createElement('span');
+    sp.className = 'spinner';
+    icon.replaceWith(sp);
+  } else if (!busy && ts.icon && icon.classList.contains('spinner')) {
+    icon.replaceWith(ts.icon);
+  }
+}
+
+function tsReset(token) {
+  clearInterval(ts.timer);
+  ts.job = null;
+  ts.token = token;
+  $('tsStages').hidden = true;
+  $('tsWait').hidden = true;
+  $('tsOut').hidden = true;
+  $('tsError').style.display = 'none';
+  tsSetBusy(false);
+  $('tsBox').hidden = !(ts.available && token);
+}
+
+function tsFail(message) {
+  clearInterval(ts.timer);
+  $('tsStages').hidden = true;
+  $('tsWait').hidden = true;
+  $('tsError').textContent = '⚠ ' + message;
+  $('tsError').style.display = 'block';
+  tsSetBusy(false);
+}
+
+async function tsStart() {
+  if (!ts.token) return;
+  tsSetBusy(true);
+  $('tsError').style.display = 'none';
+  $('tsOut').hidden = true;
+  try {
+    const res = await fetch('/api/transcribe', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({token: ts.token, mode: tsMode()}),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '文字起こしを始められませんでした');
+    ts.job = data.job;
+    clearInterval(ts.timer);
+    ts.timer = setInterval(tsPoll, 500);
+    tsPoll();
+  } catch (e) {
+    tsFail(e.message);
+  }
+}
+
+async function tsPoll() {
+  const job = ts.job;
+  if (!job) return;
+  let v;
+  try {
+    const res = await fetch(`/api/transcribe/${job}`);
+    v = await res.json();
+    if (!res.ok) throw new Error(v.error || '文字起こしの状態を取れませんでした');
+  } catch (e) {
+    tsFail(e.message);
+    return;
+  }
+  if (job !== ts.job) return;  // 途中で別の変換が始まった
+  if (v.state === 'queued') {
+    const at = v.stages.findIndex(s => s.key === v.stage);
+    $('tsStages').innerHTML = v.stages.map((s, i) => {
+      const cls = at < 0 ? '' : i < at ? 'done' : i === at ? 'now' : '';
+      return `<li class="${cls}"><span class="mark">${cls === 'done' ? TS_CHECK : ''}</span>${s.label}</li>`;
+    }).join('');
+    $('tsStages').hidden = false;
+    $('tsWait').textContent = `経過 ${Math.round(v.elapsed)}秒 · 立ち上げの目安は約${v.expected}秒`;
+    $('tsWait').hidden = false;
+  } else if (v.state === 'running') {
+    $('tsStages').hidden = true;
+    $('tsWait').textContent = '音声を読んで文字にしています';
+    $('tsWait').hidden = false;
+  } else if (v.state === 'done') {
+    clearInterval(ts.timer);
+    $('tsStages').hidden = true;
+    $('tsWait').hidden = true;
+    ts.text = v.text;
+    const empty = !v.text;
+    $('tsText').textContent = empty ? '話し声が見つかりませんでした' : v.text;
+    const sec = (v.seconds.read + v.seconds.asr).toFixed(1);
+    $('tsMeta').textContent = `${v.chars.toLocaleString()}字 · ${v.modeLabel} · ${sec}秒`;
+    $('tsActions').hidden = empty;
+    $('tsOut').hidden = false;
+    tsSetBusy(false);
+    $('tsOut').scrollIntoView({behavior: 'smooth', block: 'nearest'});
+  } else if (v.state === 'error') {
+    tsFail(v.message);
+  }
+}
+
+async function tsCopy() {
+  const label = $('tsCopy').querySelector('span');
+  try {
+    await navigator.clipboard.writeText(ts.text);
+  } catch (e) {
+    console.warn('クリップボードの API が使えないので execCommand で写します', e);
+    const ta = document.createElement('textarea');
+    ta.value = ts.text;
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    if (!ok) {
+      tsFail('コピーできませんでした。本文を選んで Ctrl+C で写してください');
+      return;
+    }
+  }
+  label.textContent = 'コピーしました';
+  setTimeout(() => { label.textContent = 'コピー'; }, 1500);
+}
+
+async function tsSave(kind) {
+  if (!ts.job) return;
+  if (window.pywebview) {
+    const r = await window.pywebview.api.save_transcript(ts.job, kind);
+    if (r && r.error) tsFail(r.error);
+  } else {
+    window.location.href = `/api/transcribe/${ts.job}/file?kind=${kind}`;
+  }
+}
+
+async function tsInit() {
+  document.querySelectorAll('input[name="tsmode"]').forEach(r => r.addEventListener('change', tsShowHint));
+  tsShowHint();
+  $('tsBtn').addEventListener('click', tsStart);
+  $('tsCopy').addEventListener('click', tsCopy);
+  $('tsSaveTxt').addEventListener('click', () => tsSave('txt'));
+  $('tsSaveSrt').addEventListener('click', () => tsSave('srt'));
+  try {
+    const res = await fetch('/api/transcribe/status');
+    ts.available = !!(await res.json()).available;
+  } catch (e) {
+    console.warn('文字起こしの環境を確かめられませんでした', e);
+  }
+  if (ts.token) tsReset(ts.token);
+}
+tsInit();
 
 document.getElementById('url').addEventListener('keydown', e => {
   if (e.key === 'Enter') convert();
@@ -646,6 +908,58 @@ def api_download(token: str):
         as_attachment=True,
         download_name=safe_name + ".mp3",
         mimetype="audio/mpeg",
+    )
+
+
+@app.route("/api/transcribe/status")
+def api_transcribe_status():
+    return jsonify(TRANSCRIBER.status())
+
+
+@app.route("/api/transcribe", methods=["POST"])
+def api_transcribe():
+    data = request.get_json(silent=True) or {}
+    token = data.get("token", "")
+    mode = data.get("mode", "intended")
+    if not re.match(r'^[a-f0-9]{8}$', token):
+        return jsonify({"error": "Invalid token"}), 400
+    if mode not in MODE_LABELS:
+        mode = "intended"
+    if not TRANSCRIBER.available():
+        return jsonify({"error": "この PC には文字起こしの環境（Haas）がありません"}), 404
+    audio = TMP_DIR / f"{token}.mp3"
+    if not audio.exists():
+        return jsonify({"error": "ファイルが見つかりません（期限切れの可能性があります）"}), 404
+    ffmpeg_dir = get_ffmpeg_dir()
+    ffmpeg = str(Path(ffmpeg_dir) / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")) if ffmpeg_dir else None
+    job = TRANSCRIBER.submit(audio, mode, TITLES.get(token, "audio"), ffmpeg)
+    return jsonify({"job": job})
+
+
+@app.route("/api/transcribe/<job_id>")
+def api_transcribe_job(job_id: str):
+    if not re.match(r'^[a-f0-9]{12}$', job_id):
+        return jsonify({"error": "Invalid job"}), 400
+    view = TRANSCRIBER.view(job_id)
+    if view is None:
+        return jsonify({"error": "文字起こしの記録が見つかりません（アプリを開き直しましたか？）"}), 404
+    return jsonify(view)
+
+
+@app.route("/api/transcribe/<job_id>/file")
+def api_transcribe_file(job_id: str):
+    kind = request.args.get("kind", "txt")
+    if not re.match(r'^[a-f0-9]{12}$', job_id) or kind not in ("txt", "srt"):
+        return jsonify({"error": "Invalid request"}), 400
+    got = TRANSCRIBER.export(job_id, kind)
+    if got is None:
+        return jsonify({"error": "文字起こしの結果が見つかりません"}), 404
+    stem, content = got
+    return send_file(
+        io.BytesIO(content.encode("utf-8")),
+        as_attachment=True,
+        download_name=f"{stem}.{kind}",
+        mimetype="text/plain" if kind == "txt" else "application/x-subrip",  # text/* には Flask が charset=utf-8 を付ける
     )
 
 
